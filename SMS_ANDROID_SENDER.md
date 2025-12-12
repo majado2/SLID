@@ -36,3 +36,9 @@
 - لا يوجد Authentication في الـMVP؛ إذا أُضيف لاحقًا يمكن تمرير Header ثابت.
 - يرجى التعامل مع إذن إرسال SMS على الأندرويد (`SEND_SMS`)، وإظهار تنبيه واضح للمستخدم.
 - لا يوجد منطق إعادة محاولات أو Locking؛ في حال الحاجة يمكن إضافة من جانب التطبيق (مثلاً: عدم طلب رسالة جديدة قبل إنهاء إرسال الحالية).***
+
+## ملاحظة حول إنشاء الرسائل
+
+- الخادم ينشئ رسائل SMS تلقائياً بحالة `pending` عند إنشاء طلب تتبع قناة SMS (`POST /api/tracking-requests/sms`)، وتتضمن رابط القبول:
+  `https://slid-ksa.netlify.app/consent?request_id={REQUEST_ID}&national_id={NATIONAL_ID}`
+- أنت كمبرمج الأندرويد لا تحتاج لاستدعاء `POST /sms`؛ فقط `GET /sms/pending` ثم `POST /sms/{id}/sent`.

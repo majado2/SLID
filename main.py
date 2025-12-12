@@ -402,6 +402,7 @@ _ws_connections: Dict[int, List[WebSocket]] = {}
 WS_KEEPALIVE_SECONDS = 60
 SMS_PENDING_STATUS = "pending"
 SMS_SENT_STATUS = "sent"
+CONSENT_BASE_URL = "https://slid-ksa.netlify.app/consent"
 
 
 def _row_to_beneficiary(row: Dict) -> Beneficiary:
@@ -725,6 +726,38 @@ def _insert_sms_message(payload: SMSCreate) -> SMSOut:
         cur.close()
         conn.close()
     return _fetch_sms_by_id(sms_id)
+
+
+def _compose_consent_link(request_id: int, national_id: str) -> str:
+    return f"{CONSENT_BASE_URL}?request_id={request_id}&national_id={national_id}"
+
+
+def _compose_consent_sms_message(request_id: int, national_id: str) -> str:
+    today = datetime.utcnow().date().isoformat()
+    code = f"SL{request_id}"
+    link = _compose_consent_link(request_id, national_id)
+    return (
+        f"وردنا بلاغكم رقم ({code}) عبر منصة أبشر،\n\n"
+        "ونأمل منكم الدخول فورا عبر الرابط التالي\n\n"
+        "والسماح بتحديد موقعكم الجغرافي لتسريع\n\n"
+        "وصول فرق الطوارئ في أسرع وقت ممكن:\n"
+        f"{today}\n"
+        f"{link}\n"
+        "مع تمنياتنا لكم بالسلامة"
+    )
+
+
+def _queue_sms_for_request(tr: TrackingRequestOut):
+    """ينشئ رسالة SMS pending تحتوي رابط القبول للمستفيد."""
+    try:
+        b = _fetch_beneficiary_by_id(tr.beneficiary_id)
+        if not b:
+            return
+        sms_body = _compose_consent_sms_message(tr.id, b.national_id)
+        _insert_sms_message(SMSCreate(to=b.mobile, message=sms_body))
+    except Exception:
+        # لا نمنع إنشاء الطلب إذا فشل إدراج الـSMS (جدول ناقص مثلاً)
+        pass
 
 
 def _fetch_sms_by_id(sms_id: int) -> SMSOut:
@@ -1405,7 +1438,10 @@ def beneficiary_tracking_requests(beneficiary_id: int):
 def create_tracking_request(payload: TrackingRequestCreate):
     if payload.channel not in ("API", "SMS"):
         raise HTTPException(status_code=400, detail="Channel must be API or SMS")
-    return _create_tracking_request_db(payload)
+    tr = _create_tracking_request_db(payload)
+    if tr.channel == "SMS":
+        _queue_sms_for_request(tr)
+    return tr
 
 
 @app.post(
