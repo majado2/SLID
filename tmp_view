@@ -1,0 +1,685 @@
+from datetime import datetime, timedelta
+from enum import Enum
+from typing import Dict, List, Optional
+
+from fastapi import FastAPI, HTTPException
+from fastapi import WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+# Database connection placeholders (not used in this in-memory MVP)
+DB_CONFIG = {
+    "host": "localhost",
+    "user": "root",
+    "password": "",
+    "database": "slid",
+}
+
+app = FastAPI(
+    title="SLID API",
+    description="MVP توضيحي لخدمة SLID مع توثيق OpenAPI",
+    version="0.1.0",
+    openapi_tags=[
+        {"name": "Auth", "description": "تسجيل الدخول للمستفيد (OTP ثابت 0000)"},
+        {"name": "Beneficiary", "description": "إدارة بيانات المستفيد والهوية المكانية"},
+        {"name": "TrackingRequests", "description": "إدارة طلبات وسجلات التتبع المكاني للجهات + دخول/خروج المستخدمين الحكوميين + الإحصاءات"},
+    ],
+)
+
+# السماح بالطلبات من أي مصدر (CORS مفتوح للـMVP)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class LocationStatus(str, Enum):
+    active = "active"
+    inactive = "inactive"
+
+
+class TrackingStatus(str, Enum):
+    new = "new"
+    in_progress = "in_progress"
+    done = "done"
+    rejected = "rejected"
+
+
+class Beneficiary(BaseModel):
+    id: int
+    name: str
+    mobile: str
+    national_id: str
+    password_hash: str = Field(default="hashed-password")  # تجريبي
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    accuracy_m: Optional[float] = None
+    altitude_m: Optional[float] = None
+    location_verification: LocationStatus = LocationStatus.inactive
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class BeneficiaryOut(BaseModel):
+    id: int
+    name: str
+    mobile: str
+    national_id: str
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    accuracy_m: Optional[float] = None
+    altitude_m: Optional[float] = None
+    location_verification: LocationStatus
+    updated_at: datetime
+
+
+class AuthorityUser(BaseModel):
+    id: int
+    name: str
+    authority_id: int
+    mobile: str
+    password_hash: str
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class BeneficiaryCreate(BaseModel):
+    name: str
+    mobile: str
+    national_id: str
+    password: str = Field(default="password")
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    accuracy_m: Optional[float] = None
+    altitude_m: Optional[float] = None
+    location_verification: LocationStatus = LocationStatus.inactive
+
+
+class BeneficiaryUpdate(BaseModel):
+    name: Optional[str] = None
+    mobile: Optional[str] = None
+    password: Optional[str] = None
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    accuracy_m: Optional[float] = None
+    altitude_m: Optional[float] = None
+    location_verification: Optional[LocationStatus] = None
+
+
+class AuthorityAuthRequest(BaseModel):
+    mobile: str
+    password: str
+
+
+class AuthorityAuthResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_at: datetime
+    authority_id: int
+    user_id: int
+    name: str
+
+
+class UserStats(BaseModel):
+    total_users: int
+    active_location_users: int
+    inactive_location_users: int
+    benefited_users: int
+    not_benefited_users: int
+
+
+class TrackingStats(BaseModel):
+    total_requests: int
+    requests_by_status: Dict[TrackingStatus, int]
+
+
+class AuthorityStats(BaseModel):
+    total_authorities: int
+
+
+class DashboardStats(BaseModel):
+    users: UserStats
+    tracking: TrackingStats
+    authorities: AuthorityStats
+
+
+class TrackingRequestFull(BaseModel):
+    request: TrackingRequestOut
+    logs: List[TrackingLogOut]
+
+
+class LocationVerifyRequest(BaseModel):
+    national_id: str
+    latitude: float
+    longitude: float
+    accuracy_m: Optional[float] = None
+    altitude_m: Optional[float] = None
+
+
+class LocationUpdateRequest(LocationVerifyRequest):
+    location_verification: Optional[LocationStatus] = None
+
+
+class LocationStatusResponse(BaseModel):
+    national_id: str
+    location_verification: LocationStatus
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    accuracy_m: Optional[float] = None
+    altitude_m: Optional[float] = None
+    updated_at: datetime
+
+
+class AuthLoginRequest(BaseModel):
+    national_id: str
+    otp: str = Field(..., description="OTP تجريبي ثابت: 0000")
+
+
+class AuthLoginResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_at: datetime
+
+
+class TrackingRequestCreate(BaseModel):
+    beneficiary_id: int
+    authority_id: int
+    channel: str = Field(..., pattern="^(API|SMS)$")
+
+
+class TrackingRequestOut(BaseModel):
+    id: int
+    requester_id: int
+    beneficiary_id: int
+    authority_id: int
+    channel: str
+    status: TrackingStatus
+    created_at: datetime
+    expires_at: Optional[datetime] = None
+    approved_at: Optional[datetime] = None
+
+
+class TrackingLogCreate(BaseModel):
+    latitude: float
+    longitude: float
+    accuracy_m: Optional[float] = None
+    altitude_m: Optional[float] = None
+    captured_at: datetime
+
+
+class TrackingLogOut(TrackingLogCreate):
+    id: int
+    tracking_request_id: int
+
+
+# In-memory stores (MVP)
+beneficiaries = {
+    "1234567890": Beneficiary(
+        id=1,
+        name="Test User",
+        mobile="0500000000",
+        national_id="1234567890",
+        latitude=24.7136,
+        longitude=46.6753,
+        accuracy_m=5.0,
+        altitude_m=612.0,
+        location_verification=LocationStatus.active,
+    )
+}
+authority_users = {
+    "0588888888": AuthorityUser(
+        id=1,
+        name="Gov User",
+        authority_id=10,
+        mobile="0588888888",
+        password_hash="password",  # تجريبي
+    ),
+    "0530090265": AuthorityUser(
+        id=2,
+        name="Gov User 2",
+        authority_id=11,
+        mobile="0530090265",
+        password_hash="123",  # كما طلبت
+    )
+}
+tracking_requests = {}
+tracking_logs = {}
+_tracking_request_seq = 1
+_tracking_log_seq = 1
+_beneficiary_seq = 2  # بدأنا من 2 لأن هناك مستفيد مبدئي id=1
+_ws_connections: Dict[int, List[WebSocket]] = {}
+
+
+def _require_beneficiary(national_id: str) -> Beneficiary:
+    if national_id not in beneficiaries:
+        raise HTTPException(status_code=404, detail="Beneficiary not found")
+    return beneficiaries[national_id]
+
+
+def _require_beneficiary_by_id(beneficiary_id: int) -> Beneficiary:
+    for b in beneficiaries.values():
+        if b.id == beneficiary_id:
+            return b
+    raise HTTPException(status_code=404, detail="Beneficiary not found")
+
+
+def _broadcast_log(request_id: int, log: Dict):
+    if request_id not in _ws_connections:
+        return
+    for ws in list(_ws_connections[request_id]):
+        try:
+            ws.send_json({"event": "log_added", "data": log})
+        except Exception:
+            # drop broken connections
+            _ws_connections[request_id].remove(ws)
+
+
+def _require_authority_user(mobile: str, password: str) -> AuthorityUser:
+    user = authority_users.get(mobile)
+    if not user or user.password_hash != password:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    return user
+
+
+def _compute_dashboard_stats() -> DashboardStats:
+    total_users = len(beneficiaries)
+    active_users = sum(1 for b in beneficiaries.values() if b.location_verification == LocationStatus.active)
+    inactive_users = total_users - active_users
+
+    benefited_ids = set()
+    for logs in tracking_logs.values():
+        for log in logs:
+            benefited_ids.add(log.get("beneficiary_id"))
+    benefited_users = len(benefited_ids)
+    not_benefited_users = max(total_users - benefited_users, 0)
+
+    status_counts: Dict[TrackingStatus, int] = {status: 0 for status in TrackingStatus}
+    for tr in tracking_requests.values():
+        status_counts[tr.status] = status_counts.get(tr.status, 0) + 1
+
+    authority_ids = set()
+    for tr in tracking_requests.values():
+        authority_ids.add(tr.authority_id)
+    for user in authority_users.values():
+        authority_ids.add(user.authority_id)
+
+    return DashboardStats(
+        users=UserStats(
+            total_users=total_users,
+            active_location_users=active_users,
+            inactive_location_users=inactive_users,
+            benefited_users=benefited_users,
+            not_benefited_users=not_benefited_users,
+        ),
+        tracking=TrackingStats(
+            total_requests=len(tracking_requests),
+            requests_by_status=status_counts,
+        ),
+        authorities=AuthorityStats(total_authorities=len(authority_ids)),
+    )
+
+
+@app.post("/api/auth/login", tags=["Auth"], response_model=AuthLoginResponse)
+def auth_login(payload: AuthLoginRequest):
+    if payload.otp != "0000":
+        raise HTTPException(status_code=401, detail="Invalid OTP")
+    # لا يوجد تخزين للجلسة في هذا الـMVP؛ نرجع توكن شكلي
+    now = datetime.utcnow()
+    token = f"dummy-token-for-{payload.national_id}"
+    return AuthLoginResponse(access_token=token, expires_at=now + timedelta(hours=1))
+
+
+@app.post(
+    "/api/authority/auth/login",
+    tags=["TrackingRequests"],
+    response_model=AuthorityAuthResponse,
+    description="تسجيل دخول مستخدم حكومي باستخدام رقم الجوال وكلمة المرور (تجريبية).",
+)
+def authority_login(payload: AuthorityAuthRequest):
+    user = _require_authority_user(payload.mobile, payload.password)
+    now = datetime.utcnow()
+    token = f"authority-token-{user.id}"
+    return AuthorityAuthResponse(
+        access_token=token,
+        expires_at=now + timedelta(hours=2),
+        authority_id=user.authority_id,
+        user_id=user.id,
+        name=user.name,
+    )
+
+
+@app.post(
+    "/api/authority/auth/logout",
+    tags=["TrackingRequests"],
+    description="تسجيل خروج المستخدم الحكومي (شكلية في الـMVP، لا جلسات حقيقية).",
+)
+def authority_logout():
+    return {"message": "logged out"}
+
+
+@app.get("/api/users/{national_id}", tags=["Beneficiary"], response_model=BeneficiaryOut)
+def get_user(national_id: str):
+    return _require_beneficiary(national_id)
+
+
+@app.post(
+    "/api/location/verify",
+    tags=["Beneficiary"],
+    response_model=LocationStatusResponse,
+    description="توثيق الهوية المكانية وتسجيل أول إحداثيات (OTP سابقًا تم التحقق منه).",
+)
+def verify_location(payload: LocationVerifyRequest):
+    b = _require_beneficiary(payload.national_id)
+    b.latitude = payload.latitude
+    b.longitude = payload.longitude
+    b.accuracy_m = payload.accuracy_m
+    b.altitude_m = payload.altitude_m
+    b.location_verification = LocationStatus.active
+    b.updated_at = datetime.utcnow()
+    return LocationStatusResponse(
+        national_id=b.national_id,
+        location_verification=b.location_verification,
+        latitude=b.latitude,
+        longitude=b.longitude,
+        accuracy_m=b.accuracy_m,
+        altitude_m=b.altitude_m,
+        updated_at=b.updated_at,
+    )
+
+
+@app.get(
+    "/api/location/verify-status",
+    tags=["Beneficiary"],
+    response_model=LocationStatusResponse,
+)
+def verify_status(national_id: str):
+    b = _require_beneficiary(national_id)
+    return LocationStatusResponse(
+        national_id=b.national_id,
+        location_verification=b.location_verification,
+        latitude=b.latitude,
+        longitude=b.longitude,
+        accuracy_m=b.accuracy_m,
+        altitude_m=b.altitude_m,
+        updated_at=b.updated_at,
+    )
+
+
+@app.put(
+    "/api/location/update",
+    tags=["Beneficiary"],
+    response_model=LocationStatusResponse,
+    description="تعديل الإحداثيات أو حالة التفعيل المكانية.",
+)
+def update_location(payload: LocationUpdateRequest):
+    b = _require_beneficiary(payload.national_id)
+    b.latitude = payload.latitude
+    b.longitude = payload.longitude
+    b.accuracy_m = payload.accuracy_m
+    b.altitude_m = payload.altitude_m
+    if payload.location_verification:
+        b.location_verification = payload.location_verification
+    b.updated_at = datetime.utcnow()
+    return LocationStatusResponse(
+        national_id=b.national_id,
+        location_verification=b.location_verification,
+        latitude=b.latitude,
+        longitude=b.longitude,
+        accuracy_m=b.accuracy_m,
+        altitude_m=b.altitude_m,
+        updated_at=b.updated_at,
+    )
+
+
+@app.get(
+    "/api/tracking/logs",
+    tags=["Beneficiary"],
+    response_model=List[TrackingLogOut],
+    description="عرض سجلات التتبع للمستفيد عبر جميع الطلبات.",
+)
+def get_tracking_logs(national_id: str):
+    _require_beneficiary(national_id)
+    results = []
+    for logs in tracking_logs.values():
+        for log in logs:
+            if log.get("beneficiary_id") == beneficiaries[national_id].id:
+                results.append(log)
+    return results
+
+
+@app.get(
+    "/api/beneficiaries",
+    tags=["TrackingRequests"],
+    response_model=List[BeneficiaryOut],
+    description="عرض جميع المستفيدين (واجهة الجهات).",
+)
+def list_beneficiaries():
+    return list(beneficiaries.values())
+
+
+@app.post(
+    "/api/beneficiaries",
+    tags=["TrackingRequests"],
+    response_model=BeneficiaryOut,
+    description="إضافة مستفيد جديد (CRUD للمستفيدين).",
+)
+def create_beneficiary(payload: BeneficiaryCreate):
+    global _beneficiary_seq
+    if payload.national_id in beneficiaries:
+        raise HTTPException(status_code=400, detail="Beneficiary already exists")
+    b = Beneficiary(
+        id=_beneficiary_seq,
+        name=payload.name,
+        mobile=payload.mobile,
+        national_id=payload.national_id,
+        password_hash=payload.password,
+        latitude=payload.latitude,
+        longitude=payload.longitude,
+        accuracy_m=payload.accuracy_m,
+        altitude_m=payload.altitude_m,
+        location_verification=payload.location_verification,
+        created_at=datetime.utcnow(),
+        updated_at=datetime.utcnow(),
+    )
+    beneficiaries[payload.national_id] = b
+    _beneficiary_seq += 1
+    return b
+
+
+@app.put(
+    "/api/beneficiaries/{national_id}",
+    tags=["TrackingRequests"],
+    response_model=BeneficiaryOut,
+    description="تعديل بيانات مستفيد (CRUD للمستفيدين).",
+)
+def update_beneficiary(national_id: str, payload: BeneficiaryUpdate):
+    b = _require_beneficiary(national_id)
+    if payload.name is not None:
+        b.name = payload.name
+    if payload.mobile is not None:
+        b.mobile = payload.mobile
+    if payload.password is not None:
+        b.password_hash = payload.password
+    if payload.latitude is not None:
+        b.latitude = payload.latitude
+    if payload.longitude is not None:
+        b.longitude = payload.longitude
+    if payload.accuracy_m is not None:
+        b.accuracy_m = payload.accuracy_m
+    if payload.altitude_m is not None:
+        b.altitude_m = payload.altitude_m
+    if payload.location_verification is not None:
+        b.location_verification = payload.location_verification
+    b.updated_at = datetime.utcnow()
+    return b
+
+
+@app.get(
+    "/api/beneficiaries/{beneficiary_id}/tracking-requests",
+    tags=["TrackingRequests"],
+    response_model=List[TrackingRequestOut],
+    description="عرض طلبات التتبع الخاصة بمستفيد محدد (ملف المستفيد).",
+)
+def beneficiary_tracking_requests(beneficiary_id: int):
+    _require_beneficiary_by_id(beneficiary_id)
+    return [tr for tr in tracking_requests.values() if tr.beneficiary_id == beneficiary_id]
+
+
+@app.post(
+    "/api/tracking-requests",
+    tags=["TrackingRequests"],
+    response_model=TrackingRequestOut,
+    description="إنشاء طلب تتبع مكاني جديد (قناة API).",
+)
+def create_tracking_request(payload: TrackingRequestCreate):
+    global _tracking_request_seq
+    if payload.channel not in ("API", "SMS"):
+        raise HTTPException(status_code=400, detail="Channel must be API or SMS")
+    request_id = _tracking_request_seq
+    _tracking_request_seq += 1
+    tracking_requests[request_id] = TrackingRequestOut(
+        id=request_id,
+        requester_id=payload.authority_id,  # تجريبي: نستخدم authority_id كمقدم طلب
+        beneficiary_id=payload.beneficiary_id,
+        authority_id=payload.authority_id,
+        channel=payload.channel,
+        status=TrackingStatus.new,
+        created_at=datetime.utcnow(),
+        expires_at=None,
+        approved_at=None,
+    )
+    tracking_logs[request_id] = []
+    return tracking_requests[request_id]
+
+
+@app.post(
+    "/api/tracking-requests/sms",
+    tags=["TrackingRequests"],
+    response_model=TrackingRequestOut,
+    description="إنشاء طلب تتبع مكاني عبر قناة SMS (محاكاة).",
+)
+def create_tracking_request_sms(payload: TrackingRequestCreate):
+    payload.channel = "SMS"
+    return create_tracking_request(payload)
+
+
+@app.get(
+    "/api/tracking-requests",
+    tags=["TrackingRequests"],
+    response_model=List[TrackingRequestOut],
+    description="عرض جميع طلبات التتبع المكاني.",
+)
+def list_tracking_requests():
+    return list(tracking_requests.values())
+
+
+@app.get(
+    "/api/tracking-requests/{request_id}",
+    tags=["TrackingRequests"],
+    response_model=TrackingRequestOut,
+    description="عرض تفاصيل طلب تتبع مكاني مفرد.",
+)
+def get_tracking_request(request_id: int):
+    tr = tracking_requests.get(request_id)
+    if not tr:
+        raise HTTPException(status_code=404, detail="Tracking request not found")
+    return tr
+
+
+@app.get(
+    "/api/tracking-requests/{request_id}/logs",
+    tags=["TrackingRequests"],
+    response_model=List[TrackingLogOut],
+    description="عرض جميع سجلات التتبع لطلب معيّن.",
+)
+def get_tracking_request_logs(request_id: int):
+    if request_id not in tracking_logs:
+        raise HTTPException(status_code=404, detail="Tracking request not found")
+    return tracking_logs[request_id]
+
+
+@app.post(
+    "/api/tracking-requests/{request_id}/logs",
+    tags=["TrackingRequests"],
+    response_model=TrackingLogOut,
+    description="إضافة سجل تتبع جديد لطلب معيّن.",
+)
+def add_tracking_log(request_id: int, payload: TrackingLogCreate):
+    global _tracking_log_seq
+    tr = tracking_requests.get(request_id)
+    if not tr:
+        raise HTTPException(status_code=404, detail="Tracking request not found")
+    log = {
+        "id": _tracking_log_seq,
+        "tracking_request_id": request_id,
+        "latitude": payload.latitude,
+        "longitude": payload.longitude,
+        "accuracy_m": payload.accuracy_m,
+        "altitude_m": payload.altitude_m,
+        "captured_at": payload.captured_at,
+        "beneficiary_id": tr.beneficiary_id,
+    }
+    _tracking_log_seq += 1
+    tracking_logs[request_id].append(log)
+    _broadcast_log(request_id, log)
+    return log
+
+
+@app.get(
+    "/api/tracking-requests/{request_id}/full",
+    tags=["TrackingRequests"],
+    response_model=TrackingRequestFull,
+    description="عرض تفاصيل الطلب مع سجلاته في استجابة واحدة.",
+)
+def get_tracking_request_full(request_id: int):
+    tr = tracking_requests.get(request_id)
+    if not tr:
+        raise HTTPException(status_code=404, detail="Tracking request not found")
+    logs = tracking_logs.get(request_id, [])
+    return TrackingRequestFull(request=tr, logs=logs)
+
+
+@app.get(
+    "/api/stats/dashboard",
+    tags=["TrackingRequests"],
+    response_model=DashboardStats,
+    description="إحصاءات لوحة القيادة للمستفيدين والطلبات والجهات.",
+)
+def dashboard_stats():
+    return _compute_dashboard_stats()
+
+
+@app.websocket("/ws/tracking-requests/{request_id}")
+async def tracking_request_ws(websocket: WebSocket, request_id: int):
+    await websocket.accept()
+    if request_id not in tracking_requests:
+        await websocket.send_json({"event": "error", "message": "Tracking request not found"})
+        await websocket.close()
+        return
+    _ws_connections.setdefault(request_id, []).append(websocket)
+    try:
+        # إرسال الحالة الحالية
+        await websocket.send_json(
+            {
+                "event": "init",
+                "data": {
+                    "request": tracking_requests[request_id],
+                    "logs": tracking_logs.get(request_id, []),
+                },
+            }
+        )
+        while True:
+            # انتظار رسائل (يمكن توسيعها لاحقاً)
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if request_id in _ws_connections and websocket in _ws_connections[request_id]:
+            _ws_connections[request_id].remove(websocket)
+
+
+@app.get("/", include_in_schema=False)
+def root():
+    return {"message": "SLID API MVP. اذهب إلى /docs لعرض التوثيق."}
